@@ -1,0 +1,19 @@
+{
+  "eeprom": [
+    {
+      "node": "/soc/pcie@f000000/pcie@0,0/wifi@0,0",
+      "filename": "MT7603E.bin"
+    },
+    {
+      "node": "/soc/pcie@f100000/pcie@0,0/wifi@0,0",
+      "filename": "MT7613E_EEPROM.bin"
+    }
+  ],
+  "ethernet_nodes": [
+    "/soc/ethernet@92000000/ethernet-ports/port@0",
+    "/soc/ethernet@92000000/ethernet-ports/port@1",
+    "/soc/ethernet@92000000/ethernet-ports/port@2",
+    "/soc/ethernet@92000000/ethernet-ports/port@3"
+  ],
+  "uimage_timestamp": 1791825284
+}
