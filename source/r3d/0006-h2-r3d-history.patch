@@ -1,0 +1,283 @@
+--- a/drivers/net/ethernet/zte/zx279128s-eth.h
++++ b/drivers/net/ethernet/zte/zx279128s-eth.h
+@@ -283,6 +283,26 @@
+ 	u32			mib_last[ZX_MIB_NUM];	/* last register values */
+ };
+ 
++/* R3D. Fixed-size metadata only. Never copy Ethernet payloads. */
++#define H2_HIST 32
++#define H2_LAST 12
++struct h2_point {
++	u32 ms, prod, done, pending, hw, irq, polls, rx, bmu, ctrl;
++	u32 reclaim, raw, last_nonzero, last_ms, stops, carrier, when;
++};
++struct h2_meta {
++	u32 seq, hw, rx, irq_count, ms;
++	u16 bp, len;
++	u8 port, cpu;
++};
++struct h2_flight {
++	struct h2_point history[H2_HIST];
++	struct h2_meta tail[H2_LAST];
++	u32 desc[3][4]; /* previous, next expected, following */
++	u32 mark, n, used, head;
++	bool frozen;
++};
++
+ struct zx_eth_adapter {
+ 	struct device		*dev;
+ 	void __iomem		*base;
+@@ -315,11 +335,10 @@
+ 	/* R3: index of next expected completion is tx_complete_cnt % ring size. */
+ 	u32			h2_peak, h2_defer, h2_wait, h2_irq, h2_polls;
+ 	u32			h2_first_progress, h2_first_bmu;
+-	struct {
+-		u32	seq, hw, rx, irq_count;
+-		u16	bp, len;
+-		u8	port, cpu;
+-	} h2_meta[ZX_TX_QUEUE_LIMIT];
++	struct h2_meta h2_meta[ZX_TX_QUEUE_LIMIT];
++	struct h2_flight flight;
++	u32 diag_reclaims, diag_raw, diag_nonzero, diag_last_ms;
++
+ 	u32			tx_pending;
+ 	u32			tx_complete_cnt;
+ 	u32			tx_done_excess;
+--- a/drivers/net/ethernet/zte/zx279128s-main.c
++++ b/drivers/net/ethernet/zte/zx279128s-main.c
+@@ -37,6 +37,7 @@
+ #include <linux/rtnetlink.h>
+ #include <linux/seq_file.h>
+ #include <linux/vmalloc.h>
++#include <linux/timekeeping.h>
+ 
+ #include "zx279128s-eth.h"
+ 
+@@ -602,6 +603,13 @@
+ 	u32 done = readl(adapter->base + ZX_DMA_TX_DONE) & 0xffff;
+ 	u32 n = min(done, adapter->tx_pending);
+ 
++	/* TX_DONE clears on read. Use the original read, never read it twice. */
++	adapter->diag_reclaims++;
++	adapter->diag_raw = done;
++	if (done) {
++		adapter->diag_nonzero = done;
++		adapter->diag_last_ms = jiffies_to_msecs(jiffies);
++	}
+ 	if (unlikely(done > adapter->tx_pending))
+ 		adapter->tx_done_excess += done - adapter->tx_pending;
+ 	adapter->tx_complete_cnt += n;
+@@ -648,6 +656,123 @@
+ 		 ad->h2_wait, ad->h2_defer);
+ }
+ 
++/* Sample TX software state and the non-destructive progress register
++ * under the same TX lock. IRQ, carrier and RX are independent observations.
++ * Times are u32 boot ms, except last_ms and post_tick (jiffies in ms).
++ */
++static void h2_point_locked(struct zx_eth_adapter *ad, struct h2_point *x,
++			    u32 hw, u32 when)
++{
++	int p;
++
++	lockdep_assert_held(&ad->tx_lock);
++	x->ms = (u32)ktime_to_ms(ktime_get());
++	x->prod = ad->tx_cur_idx;
++	x->done = ad->tx_complete_cnt;
++	x->pending = ad->tx_pending;
++	x->hw = hw;
++	x->reclaim = ad->diag_reclaims;
++	x->raw = ad->diag_raw;
++	x->last_nonzero = ad->diag_nonzero;
++	x->last_ms = ad->diag_last_ms;
++	x->rx = READ_ONCE(ad->rx_cur_idx[0]);
++	x->irq = READ_ONCE(ad->h2_irq);
++	x->polls = ad->h2_polls;
++	x->bmu = readl(ad->base + ZX_BMU_FREE_STATUS);
++	x->ctrl = readl(ad->base + ZX_DMA_CTRL);
++	x->when = when;
++	x->stops = 0;
++	x->carrier = 0;
++	for (p = 0; p < ZX_NUM_PORTS; p++) {
++		if (!ad->ports[p])
++			continue;
++		if (netif_queue_stopped(ad->ports[p]))
++			x->stops |= BIT(p);
++		if (netif_carrier_ok(ad->ports[p]))
++			x->carrier |= BIT(p);
++	}
++}
++
++static void h2_copy_tail(struct zx_eth_adapter *ad, struct h2_flight *f)
++{
++	u32 end = ad->tx_cur_idx, i, j;
++
++	lockdep_assert_held(&ad->tx_lock);
++	f->head = ad->tx_complete_cnt % ZX_NUM_TX_DESC;
++	f->used = min_t(u32, end, H2_LAST);
++	for (i = 0; i < f->used; i++)
++		f->tail[i] = ad->h2_meta[(end - f->used + i) % ZX_TX_QUEUE_LIMIT];
++
++	/* Read only the coherent descriptor words. No buffer access. */
++	for (i = 0; i < 3; i++) {
++		u32 idx = (f->head + ZX_NUM_TX_DESC - 1 + i) % ZX_NUM_TX_DESC;
++		__le32 *d = ad->tx_ring + idx * ZX_DESC_SIZE;
++
++		for (j = 0; j < 4; j++)
++			f->desc[i][j] = le32_to_cpu(READ_ONCE(d[j]));
++	}
++}
++
++static void h2_point_record(struct zx_eth_adapter *ad, u32 hw, bool freeze)
++{
++	struct h2_flight *f = &ad->flight;
++
++	lockdep_assert_held(&ad->tx_lock);
++	if (f->frozen)
++		return;
++	h2_point_locked(ad, &f->history[f->mark], hw, freeze ? 1 : 0);
++	f->mark = (f->mark + 1) % H2_HIST;
++	f->n = min_t(u32, f->n + 1, H2_HIST);
++	if (freeze) {
++		h2_copy_tail(ad, f);
++		f->frozen = true;
++	}
++}
++
++static int h2_trace_show(struct seq_file *s, void *data)
++{
++	struct zx_eth_adapter *ad = dev_get_drvdata(s->private);
++	struct h2_flight *f;
++	struct h2_point live;
++	u32 i;
++
++	f = kmalloc(sizeof(*f), GFP_KERNEL);
++	if (!f)
++		return -ENOMEM;
++	rtnl_lock();
++	spin_lock_bh(&ad->tx_lock);
++	*f = ad->flight;
++	if (!f->frozen)
++		h2_copy_tail(ad, f);
++	h2_point_locked(ad, &live, readl(ad->base + H2_DMA_PROGRESS), 2);
++	spin_unlock_bh(&ad->tx_lock);
++	rtnl_unlock();
++	seq_printf(s, "H2-R3D gen=1 frozen=%u history=%u tail=%u head=%u\n",
++		   f->frozen, f->n, f->used, f->head);
++	for (i = 0; i <= f->n; i++) {
++		const struct h2_point *x = i == f->n ? &live :
++			&f->history[(f->mark + H2_HIST - f->n + i) % H2_HIST];
++
++		seq_printf(s, "pt kind=%u ms=%u sub=%u done=%u pend=%u hw=%08x irq=%u polls=%u rx0=%u bmu=%08x ctrl=%08x reap=%u raw=%u nonzero=%u last_tick=%u stop=%x carrier=%x\n",
++			   x->when, x->ms, x->prod, x->done, x->pending, x->hw,
++			   x->irq, x->polls, x->rx, x->bmu, x->ctrl, x->reclaim,
++			   x->raw, x->last_nonzero, x->last_ms, x->stops, x->carrier);
++	}
++	for (i = 0; i < f->used; i++) {
++		const struct h2_meta *m = &f->tail[i];
++
++		seq_printf(s, "post seq=%u slot=%u post_tick=%u bp=%u len=%u port=%u cpu=%u hw=%08x rx0=%u irq=%u\n",
++			   m->seq, m->seq % ZX_NUM_TX_DESC, m->ms, m->bp,
++			   m->len, m->port, m->cpu, m->hw, m->rx, m->irq_count);
++	}
++	for (i = 0; i < 3; i++)
++		seq_printf(s, "desc slot=%u %08x/%08x/%08x/%08x\n",
++			   (f->head + ZX_NUM_TX_DESC - 1 + i) % ZX_NUM_TX_DESC,
++			   f->desc[i][0], f->desc[i][1], f->desc[i][2], f->desc[i][3]);
++	kfree(f);
++	return 0;
++}
++
+ static void h2_dma_watch(struct work_struct *work)
+ {
+ 	struct zx_eth_adapter *ad = container_of(to_delayed_work(work),
+@@ -669,6 +794,7 @@
+ 	done = ad->tx_complete_cnt;
+ 	queued = ad->tx_pending;
+ 	progress = readl(base + H2_DMA_PROGRESS);
++	h2_point_record(ad, progress, false);
+ 	spin_unlock_bh(&ad->tx_lock);
+ 
+ 	if (!queued || done != ad->seen_done ||
+@@ -702,6 +828,7 @@
+ 		spin_unlock_bh(&ad->tx_lock);
+ 		goto enable;
+ 	}
++	h2_point_record(ad, progress, true);
+ 	h2_stall_record(ad, done, progress);
+ 	ad->dma_retries++;
+ 	age = jiffies_to_msecs(jiffies - ad->quiet_since);
+@@ -836,6 +963,7 @@
+ 	progress = readl(base + H2_DMA_PROGRESS);
+ 
+ 	meta = &adapter->h2_meta[adapter->tx_cur_idx % ZX_TX_QUEUE_LIMIT];
++	meta->ms = jiffies_to_msecs(jiffies);
+ 	meta->seq = adapter->tx_cur_idx;
+ 	meta->hw = progress;
+ 	meta->rx = READ_ONCE(adapter->rx_cur_idx[0]);
+@@ -1371,17 +1499,28 @@
+ 		ZX_SPA_PORT_EN(0), ZX_SPA_PORT_EN(1), ZX_SPA_PORT_EN(2),
+ 		ZX_SPA_PORT_EN(3), ZX_SPA_PORT_EN(4), ZX_SPA_PORT_EN(6),
+ 	};
++	struct h2_point pt;
++	u32 peak, wait, defer, excess;
++	bool single;
+ 	int i;
+ 
+ 	rtnl_lock();
++	spin_lock_bh(&adapter->tx_lock);
++	h2_point_locked(adapter, &pt, readl(adapter->base + H2_DMA_PROGRESS), 2);
++	peak = adapter->h2_peak;
++	wait = adapter->h2_wait;
++	defer = adapter->h2_defer;
++	excess = adapter->tx_done_excess;
++	single = READ_ONCE(h2_single_tx);
++	spin_unlock_bh(&adapter->tx_lock);
+ 	seq_printf(s, "h2_dma_r3 stalls=%u exercises=%u failed=%u hw=%08x\n",
+ 		   adapter->dma_stalls, adapter->dma_exercises,
+-		   adapter->dma_failed, readl(adapter->base + H2_DMA_PROGRESS));
++		   adapter->dma_failed, pt.hw);
+ 	seq_printf(s, "arena=%pad open_count=%d\n",
+ 		   &adapter->buf_pool_dma, adapter->open_count);
+ 	seq_printf(s, "tx_submitted=%u tx_completed=%u tx_pending=%u tx_done_excess=%u rx_resync=%u\n",
+-		   adapter->tx_cur_idx, adapter->tx_complete_cnt,
+-		   adapter->tx_pending, adapter->tx_done_excess,
++		   pt.prod, pt.done,
++		   pt.pending, excess,
+ 		   adapter->rx_resync_cnt);
+ 	seq_printf(s, "rx_alias=%u rx_nobuf=%u rx_rel_fail=%u rx_bad=%u\n",
+ 		   adapter->rx_alias_cnt, adapter->rx_nobuf_cnt,
+@@ -1397,11 +1536,14 @@
+ 		   adapter->bmu_free_fail, adapter->bmu_free_slots);
+ 
+ 	seq_printf(s, "r3 single=%u peak=%u wait=%u defer=%u irq=%u polls=%u boot_hw=%08x boot_bmu=%08x\n",
+-		   READ_ONCE(h2_single_tx), READ_ONCE(adapter->h2_peak),
+-		   READ_ONCE(adapter->h2_wait), READ_ONCE(adapter->h2_defer),
+-		   READ_ONCE(adapter->h2_irq), READ_ONCE(adapter->h2_polls),
++		   single, peak,
++		   wait, defer,
++		   pt.irq, pt.polls,
+ 		   adapter->h2_first_progress, adapter->h2_first_bmu);
+ 
++	seq_printf(s, "r3d ms=%u reap=%u raw=%u nonzero=%u last_tick=%u rx0=%u stop=%x carrier=%x bmu=%08x ctrl=%08x frozen=%u\n",
++		   pt.ms, pt.reclaim, pt.raw, pt.last_nonzero, pt.last_ms, pt.rx,
++		   pt.stops, pt.carrier, pt.bmu, pt.ctrl, adapter->flight.frozen);
+ 	for (i = 0; i < 0x100; i += 4)
+ 		seq_printf(s, "bmu+%03x=%08x\n", i,
+ 			   readl(adapter->base + ZX_BMU_BASE + i));
+@@ -1436,6 +1578,7 @@
+ 
+ 	debugfs_create_devm_seqfile(adapter->dev, "dma_state", dir,
+ 				    zx_eth_dma_state_show);
++	debugfs_create_devm_seqfile(adapter->dev, "h2_trace", dir, h2_trace_show);
+ 	zx_idm_debugfs_init(adapter, dir);
+ }
+ 
+@@ -1666,6 +1809,7 @@
+ 	dev_notice(dev, "H2-R3: single=%u boot_hw=%08x boot_bmu=%08x\n",
+ 		   READ_ONCE(h2_single_tx), adapter->h2_first_progress,
+ 		   adapter->h2_first_bmu);
++	dev_notice(dev, "H2-R3D: trace=1 history=32 post=12 locked=1\n");
+ 	zx_eth_debugfs_init(adapter);
+ 	return 0;
+ 

@@ -1,0 +1,4 @@
+# Unified diff context starts with a literal space, including blank and tabbed lines.
+*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
+*.zImage binary
+*.sh text eol=lf

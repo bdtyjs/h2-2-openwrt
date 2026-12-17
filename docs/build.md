@@ -1,5 +1,7 @@
 # 构建方法和源码来源
 
+> 本页记录 v0.1.0 USB 优先版。已迁移到内置 NAND 的七分区设备请看 [R3D 说明](r3d.md)。
+
 发布的 ARM `zImage` 采用 Linux 6.18.55。平台起点是 [OpenWrt Sanechips 镜像的 db8b8d4 提交](https://github.com/Zlion-Y/openwrt-sanechips-mirror/tree/db8b8d4130457dbe46558a7cea872dd2dae539e6)，参考项目是 [Zlion-Y/zte-e2631-openwrt](https://github.com/Zlion-Y/zte-e2631-openwrt)。本仓库提供实际构建内核相对 Linux 6.18.55 原始源码的差异、实际配置与早期启动脚本。
 
 源码包版本和 SHA-256 如下。OpenWrt SDK 或预先构建的 OpenWrt 目标树也要与这套 ABI 匹配。

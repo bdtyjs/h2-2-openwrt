@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+
+START=92
+
+start() {
+    local mtd=/sys/class/mtd/mtd4
+    [ "$(cat "$mtd/name")" = openwrt-data ] &&
+        [ "$(cat "$mtd/offset")" -eq 2097152 ] &&
+        [ "$(cat "$mtd/size")" -eq 33554432 ] &&
+        [ "$(cat "$mtd/erasesize")" -eq 131072 ] &&
+        [ "$(cat "$mtd/writesize")" -eq 2048 ] || return 1
+    if [ ! -e /sys/class/ubi/ubi1/mtd_num ]; then
+        /sbin/h2-ubi check /dev/mtd4 4 &&
+        /sbin/h2-ubi attach /dev/ubi_ctrl 4 || return 1
+    fi
+    [ "$(cat /sys/class/ubi/ubi1/mtd_num)" -eq 4 ] &&
+        [ "$(cat /sys/class/ubi/ubi1_0/name)" = h2data ] || return 1
+    if grep -q ' /mnt/h2-data ' /proc/mounts; then
+        awk '$2=="/mnt/h2-data" && $3=="ubifs" &&
+            ($1=="ubi1:h2data" || $1=="/dev/ubi1_0") {ok=1}
+             END {exit !ok}' /proc/mounts
+        return $?
+    fi
+    mkdir -p /mnt/h2-data || return 1
+    mount -t ubifs -o noatime ubi1:h2data /mnt/h2-data
+}

@@ -24,6 +24,10 @@ PREFIX_SIZE = 0x1E0
 PAGE_SIZE = 2048
 RADIOS = {"MT7603E.bin": (512, b"\x03\x76"), "MT7613E_EEPROM.bin": (1536, b"\x63\x76")}
 PREFIX_MAGIC = bytes.fromhex("999999994444444455555555aaaaaaaa")
+VARIANTS = {
+    "usb-first": ("h2-2-usb-first.dts", b"H2 USB-first OpenWrt kernel1"),
+    "r3d": ("r3d/h2-2-internal.dts", b"H2 Internal SMP DMA R3D"),
+}
 
 def jffs2_crc(data):
     return zlib.crc32(data, 0xFFFFFFFF) ^ 0xFFFFFFFF
@@ -98,27 +102,40 @@ def get_macs(eeproms, base_mac):
         base = b"\x02" + digest[:4] + b"\x01"
     return [base[:5] + bytes([base[5] + n]) for n in range(4)]
 
-def make_dtb(directory, eeproms, macs, layout):
+def make_dtb(directory, eeproms, macs, layout, variant="usb-first"):
     path = directory / "h2.dtb"
-    subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", path,
-                    PROJECT / "source/h2-2-usb-first.dts"], check=True)
+    source = PROJECT / "source" / VARIANTS[variant][0]
     pairs = [(item["node"], "mediatek,eeprom-data", eeproms[item["filename"]]) for item in layout["eeprom"]]
     pairs += [(node, "local-mac-address", mac) for node, mac in zip(layout["ethernet_nodes"], macs)]
+    # Preserve the original R3D property order. fdtput prepends new properties.
+    if variant == "r3d":
+        dts = source.read_text()
+        labels = [item["filename"] for item in layout["eeprom"]] + [f"port{i}" for i in range(4)]
+        for label, (_, key, data) in zip(labels, pairs):
+            marker = f"/* H2:{label} */"
+            if dts.count(marker) != 1:
+                raise ValueError(f"missing or duplicate DTS marker: {label}")
+            dts = dts.replace(marker, f"{key} = [{data.hex(' ')}];")
+        subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", path],
+                       input=dts.encode(), check=True)
+    else:
+        subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", path, source], check=True)
     for node, key, data in pairs:
-        subprocess.run(["fdtput", "-t", "bx", path, node, key, *(f"{byte:02x}" for byte in data)], check=True)
+        if variant == "usb-first":
+            subprocess.run(["fdtput", "-t", "bx", path, node, key, *(f"{byte:02x}" for byte in data)], check=True)
         result = subprocess.check_output(["fdtget", "-t", "bx", path, node, key], text=True)
         if bytes(int(value, 16) for value in result.split()) != data:
             raise ValueError(f"Device Tree property did not read back: {node}/{key}")
     return path.read_bytes()
 
-def wrap_image(zimage, dtb, timestamp):
+def wrap_image(zimage, dtb, timestamp, variant="usb-first"):
     if len(zimage) < 0x30:
         raise ValueError("truncated ARM zImage")
     magic, start, end = struct.unpack_from("<III", zimage, 0x24)
     if magic != 0x016F2818 or end-start != len(zimage):
         raise ValueError("expected an ARM zImage without a pre-appended Device Tree")
     body = zimage + dtb
-    name = b"H2 USB-first OpenWrt kernel1"
+    name = VARIANTS[variant][1]
     header = struct.pack(">7I4B32s", 0x27051956, 0, timestamp, len(body),
                          0x48008000, 0x48008000, zlib.crc32(body), 5, 2, 2, 0, name)
     crc = struct.pack(">I", zlib.crc32(header))
@@ -143,9 +160,16 @@ def main():
     inputs.add_argument("--prefix", type=Path, help="480-byte kernel1 descriptor")
     parser.add_argument("--wlan", type=Path, help="4 MiB WLAN backup, required with --prefix")
     parser.add_argument("--base-mac", help="optional base Ethernet MAC, subsequent ports increment the last octet")
-    parser.add_argument("--zimage", type=Path, default=PROJECT/"firmware/h2-2-usb-first.zImage")
+    parser.add_argument("--variant", choices=VARIANTS, default="usb-first",
+                        help="r3d requires the seven-partition internal NAND layout and an existing compatible root")
+    parser.add_argument("--zimage", type=Path, help="custom bare zImage built for the selected variant")
     parser.add_argument("--out", type=Path, required=True, help="a new output directory")
     args = parser.parse_args()
+    bundled = {v: PROJECT / f"firmware/h2-2-{v}.zImage" for v in VARIANTS}
+    kernel = (args.zimage or bundled[args.variant]).read_bytes()
+    for name, path in bundled.items():
+        if name != args.variant and path.is_file() and kernel == path.read_bytes():
+            parser.error(f"this kernel requires --variant {name}")
     if args.nand_backup:
         if args.wlan or args.nand_backup.stat().st_size != NAND_SIZE:
             parser.error("--nand-backup requires exactly 256 MiB of data without OOB")
@@ -166,12 +190,13 @@ def main():
     eeproms = get_calibration(wlan)
     macs = get_macs(eeproms, args.base_mac)
     with tempfile.TemporaryDirectory() as work:
-        dtb = make_dtb(Path(work), eeproms, macs, layout)
-    image = wrap_image(args.zimage.read_bytes(), dtb, layout["uimage_timestamp"])
+        dtb = make_dtb(Path(work), eeproms, macs, layout, args.variant)
+    timestamp = 1797379200 if args.variant == "r3d" else layout["uimage_timestamp"]
+    image = wrap_image(kernel, dtb, timestamp, args.variant)
     raw = wrap_slot(prefix, image)
     os.umask(0o077)
     args.out.mkdir()
-    entries = {"h2-2-usb-first.uImage": image, "h2-2-kernel1.nand.bin": raw}
+    entries = {f"h2-2-{args.variant}.uImage": image, "h2-2-kernel1.nand.bin": raw}
     sums = []
     for name, content in entries.items():
         (args.out/name).write_bytes(content)

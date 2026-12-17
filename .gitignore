@@ -20,3 +20,27 @@ MT7613E_EEPROM.bin
 *credentials*
 *secrets*
 *password*
+
+# Local firmware, factory data and router credentials
+*.mac
+*.image-seq
+*.private
+*.log
+*.dtb
+*.bin
+*.cpio
+*.yaml
+*.yml
+!/.github/workflows/*.yaml
+!/.github/workflows/*.yml
+*.ovpn
+*.pcap*
+*.sqlite*
+*.tgz
+*.tar.gz
+*.zip
+**/etc/config/
+**/etc/openclash/
+**/etc/dropbear/
+**/etc/shadow
+**/.ssh/

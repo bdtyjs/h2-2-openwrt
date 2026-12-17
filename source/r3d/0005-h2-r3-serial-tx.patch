@@ -1,0 +1,217 @@
+--- a/drivers/net/ethernet/zte/zx279128s-eth.h
++++ b/drivers/net/ethernet/zte/zx279128s-eth.h
+@@ -312,6 +312,14 @@
+ 	u32			seen_done, seen_hw;
+ 	u32			dma_stalls, dma_exercises, dma_failed;
+ 	u32			dma_retries;
++	/* R3: index of next expected completion is tx_complete_cnt % ring size. */
++	u32			h2_peak, h2_defer, h2_wait, h2_irq, h2_polls;
++	u32			h2_first_progress, h2_first_bmu;
++	struct {
++		u32	seq, hw, rx, irq_count;
++		u16	bp, len;
++		u8	port, cpu;
++	} h2_meta[ZX_TX_QUEUE_LIMIT];
+ 	u32			tx_pending;
+ 	u32			tx_complete_cnt;
+ 	u32			tx_done_excess;
+--- a/drivers/net/ethernet/zte/zx279128s-main.c
++++ b/drivers/net/ethernet/zte/zx279128s-main.c
+@@ -584,6 +584,19 @@
+ 			      HRTIMER_MODE_REL);
+ }
+ 
++/* RAM A/B: do not post a second TX until TX_DONE accounts for the first.
++ * The hardware progress register is only a hint, never a completion credit.
++ * Old in-flight work drains naturally after a live mode change.
++ */
++static bool h2_single_tx = true;
++module_param_named(h2_single_tx, h2_single_tx, bool, 0600);
++MODULE_PARM_DESC(h2_single_tx, "RAM experiment: serialize shared TX ring");
++
++static inline u32 h2_tx_limit(void)
++{
++	return READ_ONCE(h2_single_tx) ? 1 : ZX_TX_QUEUE_LIMIT;
++}
++
+ static void zx_tx_reclaim(struct zx_eth_adapter *adapter)
+ {
+ 	u32 done = readl(adapter->base + ZX_DMA_TX_DONE) & 0xffff;
+@@ -593,7 +606,7 @@
+ 		adapter->tx_done_excess += done - adapter->tx_pending;
+ 	adapter->tx_complete_cnt += n;
+ 	adapter->tx_pending -= n;
+-	if (adapter->tx_pending < ZX_TX_QUEUE_LIMIT) {
++	if (adapter->tx_pending < h2_tx_limit()) {
+ 		int p;
+ 
+ 		for (p = 0; p < ZX_NUM_PORTS; p++)
+@@ -603,7 +616,7 @@
+ }
+ 
+ /*
+- * H2 R2: one CPU-facing ring feeds every port.  TX_DONE is
++ * H2 R3: one CPU-facing ring feeds every port.  TX_DONE is
+  * clear-on-read, so only zx_tx_reclaim() may sample it here, under
+  * tx_lock.  Never reset on queue depth alone.  Observe the progress
+  * register separately and log both indexes before touching the engine.
+@@ -611,6 +624,29 @@
+ #define H2_DMA_PROGRESS (ZX_DMA_BASE + 0x6c)
+ #define H2_DMA_CHECK_MS 250
+ #define H2_DMA_TIMEOUT_MS 2500
++
++/* Only metadata. The hardware-owned data buffers are never inspected.
++ * Called after the final reclaim, while the ring is quiesced and locked.
++ */
++static void h2_stall_record(struct zx_eth_adapter *ad, u32 done, u32 hw)
++{
++	u32 idx = done % ZX_NUM_TX_DESC;
++	__le32 *d = (__le32 *)ad->tx_ring + idx * (ZX_DESC_SIZE / sizeof(*d));
++	const typeof(ad->h2_meta[0]) *m = &ad->h2_meta[done % ZX_TX_QUEUE_LIMIT];
++
++	dev_warn(ad->dev,
++		 "H2-R3: head=%u seq=%u bp=%u bytes=%u port=%u cpu=%u posted=%08x now=%08x desc=%08x/%08x/%08x/%08x\n",
++		 idx, m->seq, m->bp, m->len, m->port, m->cpu, m->hw, hw,
++		 le32_to_cpu(READ_ONCE(d[0])), le32_to_cpu(READ_ONCE(d[1])),
++		 le32_to_cpu(READ_ONCE(d[2])), le32_to_cpu(READ_ONCE(d[3])));
++	dev_warn(ad->dev,
++		 "H2-R3: single=%u rx=%u/%u irq=%u/%u polls=%u bmu=%08x dma=%08x peak=%u wait=%u defer=%u\n",
++		 READ_ONCE(h2_single_tx), m->rx, ad->rx_cur_idx[0],
++		 m->irq_count, READ_ONCE(ad->h2_irq), READ_ONCE(ad->h2_polls),
++		 readl(ad->base + ZX_BMU_FREE_STATUS),
++		 readl(ad->base + ZX_DMA_CTRL), ad->h2_peak,
++		 ad->h2_wait, ad->h2_defer);
++}
+ 
+ static void h2_dma_watch(struct work_struct *work)
+ {
+@@ -666,6 +702,7 @@
+ 		spin_unlock_bh(&ad->tx_lock);
+ 		goto enable;
+ 	}
++	h2_stall_record(ad, done, progress);
+ 	ad->dma_retries++;
+ 	age = jiffies_to_msecs(jiffies - ad->quiet_since);
+ 	prod = ad->tx_cur_idx;
+@@ -720,7 +757,8 @@
+ 	void __iomem *base = adapter->base;
+ 	unsigned int len = skb->len;
+ 	__le32 *desc;
+-	u32 tx_idx;
++	u32 tx_idx, progress, limit;
++	typeof(adapter->h2_meta[0]) *meta;
+ 	u8 *buf_ptr;
+ 	int bp;
+ 
+@@ -732,12 +770,23 @@
+ 
+ 	spin_lock_bh(&adapter->tx_lock);
+ 	zx_tx_reclaim(adapter);
++	limit = h2_tx_limit();
++	if (limit == 1 && adapter->tx_pending) {
++		adapter->h2_wait++;
++		/* Avoid a 250 us timer round trip on a short burst. Always
++		 * recheck actual completions, even on timeout or counter wrap.
++		 */
++		readl_poll_timeout_atomic(base + H2_DMA_PROGRESS, progress,
++					  (u16)progress == (progress >> 16), 1, 8);
++		zx_tx_reclaim(adapter);
++	}
+ 	/*
+ 	 * The ports share the ring.  The queues are stopped as soon as it is
+ 	 * full, but another port's transmit may already be waiting for the
+ 	 * lock: give its frame back to the stack.
+ 	 */
+-	if (adapter->tx_pending >= ZX_TX_QUEUE_LIMIT) {
++	if (adapter->tx_pending >= limit) {
++		adapter->h2_defer++;
+ 		netif_stop_queue(netdev);
+ 		zx_tx_kick(adapter);
+ 		spin_unlock_bh(&adapter->tx_lock);
+@@ -784,10 +833,21 @@
+ 	dma_wmb();
+ 	writel(1, base + ZX_DMA_TX_START);
+ 	/* Drain the posted doorbell before another CPU takes the ring. */
+-	readl(base + H2_DMA_PROGRESS);
+-
++	progress = readl(base + H2_DMA_PROGRESS);
++
++	meta = &adapter->h2_meta[adapter->tx_cur_idx % ZX_TX_QUEUE_LIMIT];
++	meta->seq = adapter->tx_cur_idx;
++	meta->hw = progress;
++	meta->rx = READ_ONCE(adapter->rx_cur_idx[0]);
++	meta->irq_count = READ_ONCE(adapter->h2_irq);
++	meta->bp = bp;
++	meta->len = len;
++	meta->port = priv->port;
++	meta->cpu = raw_smp_processor_id();
+ 	adapter->tx_cur_idx++;
+ 	adapter->tx_pending++;
++	adapter->h2_peak = max(adapter->h2_peak, adapter->tx_pending);
++	/* Stop on contention in single mode, not after every packet. */
+ 	if (adapter->tx_pending >= ZX_TX_QUEUE_LIMIT) {
+ 		int p;
+ 
+@@ -1014,6 +1074,7 @@
+ 	if (!(readl(adapter->base + ZX_TM_INT_STATUS) & ZX_TM_INT_RX))
+ 		return IRQ_NONE;
+ 
++	WRITE_ONCE(adapter->h2_irq, READ_ONCE(adapter->h2_irq) + 1);
+ 	writel(~0, adapter->base + ZX_TM_INT_MASK);
+ 	napi_schedule(&adapter->napi);
+ 	return IRQ_HANDLED;
+@@ -1026,8 +1087,9 @@
+ 	int work_done;
+ 
+ 	spin_lock_bh(&adapter->tx_lock);
++	WRITE_ONCE(adapter->h2_polls, READ_ONCE(adapter->h2_polls) + 1);
+ 	zx_tx_reclaim(adapter);
+-	if (adapter->tx_pending >= ZX_TX_QUEUE_LIMIT)
++	if (adapter->tx_pending >= h2_tx_limit())
+ 		zx_tx_kick(adapter);
+ 	spin_unlock_bh(&adapter->tx_lock);
+ 	work_done = budget ? zx_eth_rx(adapter, budget) : 0;
+@@ -1312,7 +1374,7 @@
+ 	int i;
+ 
+ 	rtnl_lock();
+-	seq_printf(s, "h2_dma_r2 stalls=%u exercises=%u failed=%u hw=%08x\n",
++	seq_printf(s, "h2_dma_r3 stalls=%u exercises=%u failed=%u hw=%08x\n",
+ 		   adapter->dma_stalls, adapter->dma_exercises,
+ 		   adapter->dma_failed, readl(adapter->base + H2_DMA_PROGRESS));
+ 	seq_printf(s, "arena=%pad open_count=%d\n",
+@@ -1333,6 +1395,12 @@
+ 	seq_printf(s, "bmu_alloc_fail=%u bmu_alloc_late=%u bmu_free_fail=%u bmu_free_slots=%u\n",
+ 		   adapter->bmu_alloc_fail, adapter->bmu_alloc_late,
+ 		   adapter->bmu_free_fail, adapter->bmu_free_slots);
++
++	seq_printf(s, "r3 single=%u peak=%u wait=%u defer=%u irq=%u polls=%u boot_hw=%08x boot_bmu=%08x\n",
++		   READ_ONCE(h2_single_tx), READ_ONCE(adapter->h2_peak),
++		   READ_ONCE(adapter->h2_wait), READ_ONCE(adapter->h2_defer),
++		   READ_ONCE(adapter->h2_irq), READ_ONCE(adapter->h2_polls),
++		   adapter->h2_first_progress, adapter->h2_first_bmu);
+ 
+ 	for (i = 0; i < 0x100; i += 4)
+ 		seq_printf(s, "bmu+%03x=%08x\n", i,
+@@ -1565,6 +1633,8 @@
+ 		goto err_napi;
+ 
+ 	/* Start DMA only after every port, NAPI and the interrupt are ready. */
++	adapter->h2_first_progress = readl(adapter->base + H2_DMA_PROGRESS);
++	adapter->h2_first_bmu = readl(adapter->base + ZX_BMU_FREE_STATUS);
+ 	zx_dma_enable(adapter, true);
+ 
+ 	for (i = 0; i < ZX_NUM_PORTS; i++) {
+@@ -1591,8 +1661,11 @@
+ 	INIT_DELAYED_WORK(&adapter->dma_watch, h2_dma_watch);
+ 	adapter->quiet_since = jiffies;
+ 	schedule_delayed_work(&adapter->dma_watch, msecs_to_jiffies(1000));
+-	dev_notice(dev, "H2-DMA: R2 armed check_ms=%d stall_ms=%d\n",
++	dev_notice(dev, "H2-DMA: R3 armed check_ms=%d stall_ms=%d\n",
+ 		   H2_DMA_CHECK_MS, H2_DMA_TIMEOUT_MS);
++	dev_notice(dev, "H2-R3: single=%u boot_hw=%08x boot_bmu=%08x\n",
++		   READ_ONCE(h2_single_tx), adapter->h2_first_progress,
++		   adapter->h2_first_bmu);
+ 	zx_eth_debugfs_init(adapter);
+ 	return 0;
+ 

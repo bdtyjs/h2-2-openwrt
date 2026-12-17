@@ -1,0 +1,185 @@
+--- a/drivers/net/ethernet/zte/zx279128s-main.c
++++ b/drivers/net/ethernet/zte/zx279128s-main.c
+@@ -602,6 +602,129 @@
+ 	}
+ }
+ 
++/*
++ * H2 RAM test: one CPU-facing ring feeds every port.  TX_DONE is
++ * clear-on-read, so only zx_tx_reclaim() may sample it here, under
++ * tx_lock.  Never reset on queue depth alone.  Observe the progress
++ * register separately and log both indexes before touching the engine.
++ */
++#define H2_DMA_PROGRESS (ZX_DMA_BASE + 0x6c)
++#define H2_DMA_CHECK_MS 250
++#define H2_DMA_TIMEOUT_MS 2500
++
++/* One deliberate exercise of the recovery path per request, RAM lab only. */
++static bool h2_cycle;
++module_param_named(h2_cycle, h2_cycle, bool, 0600);
++
++static void h2_dma_watch(struct work_struct *work)
++{
++	struct zx_eth_adapter *ad = container_of(to_delayed_work(work),
++						struct zx_eth_adapter, dma_watch);
++	void __iomem *base = ad->base;
++	bool resumed;
++	unsigned long delay = msecs_to_jiffies(H2_DMA_CHECK_MS);
++	u32 prod, done, queued, progress, age;
++	bool test;
++	int n;
++
++	if (!rtnl_trylock())
++		goto rearm;
++	if (!ad->open_count)
++		goto idle;
++	test = READ_ONCE(h2_cycle);
++	spin_lock_bh(&ad->tx_lock);
++	if (ad->tx_pending)
++		zx_tx_reclaim(ad);
++	prod = ad->tx_cur_idx;
++	done = ad->tx_complete_cnt;
++	queued = ad->tx_pending;
++	progress = readl(base + H2_DMA_PROGRESS);
++	spin_unlock_bh(&ad->tx_lock);
++
++	if (!test) {
++		if (!queued || done != ad->seen_done ||
++		    (progress >> 16) != ad->seen_hw ||
++		    (u16)progress == (progress >> 16)) {
++			ad->dma_retries = 0;
++			ad->seen_done = done;
++			ad->seen_hw = progress >> 16;
++			ad->quiet_since = jiffies;
++			goto unlock;
++		}
++		if (time_before(jiffies, ad->quiet_since +
++				msecs_to_jiffies(H2_DMA_TIMEOUT_MS)))
++			goto unlock;
++	}
++
++	/* No datapath reinitialization. The hardware's descriptor position
++	 * survives a block reset, so never clear or renumber the live ring.
++	 * Limit retries if neither index ever advances. */
++	if (!test && ad->dma_retries >= 2)
++		goto unlock;
++	disable_irq(ad->irq);
++	napi_disable(&ad->napi);
++	hrtimer_cancel(&ad->tx_timer);
++	writel(~0, base + ZX_TM_INT_MASK);
++	spin_lock_bh(&ad->tx_lock);
++	zx_tx_reclaim(ad);
++	progress = readl(base + H2_DMA_PROGRESS);
++	if (!test && (!ad->tx_pending || ad->tx_complete_cnt != done ||
++		      (progress >> 16) != ad->seen_hw ||
++		      (u16)progress == (progress >> 16))) {
++		spin_unlock_bh(&ad->tx_lock);
++		goto enable;
++	}
++	if (test)
++		WRITE_ONCE(h2_cycle, false);
++	else
++		ad->dma_retries++;
++	age = jiffies_to_msecs(jiffies - ad->quiet_since);
++	prod = ad->tx_cur_idx;
++	queued = ad->tx_pending;
++	done = ad->tx_complete_cnt;
++	/* Stop descriptor fetch only, with the shared lock held and the
++	 * poller quiesced. Keep PHY, MAC, ring, IRQ state and BMU intact. */
++	zx_dma_enable(ad, false);
++	udelay(10);
++	dma_wmb();
++	zx_dma_enable(ad, true);
++	spin_unlock_bh(&ad->tx_lock);
++	dev_warn(ad->dev, "H2-DMA: %s submitted=%u done=%u pending=%u hw=%08x age_ms=%u rx0=%u bmu=%08x dma=%08x\n",
++		 test ? "exercise" : "stall", prod, done, queued, progress, age,
++		 ad->rx_cur_idx[0], readl(base + ZX_BMU_FREE_STATUS),
++		 readl(base + ZX_DMA_CTRL));
++	if (test)
++		ad->dma_exercises++;
++	else
++		ad->dma_stalls++;
++	for (n = 0; n < 20; n++) {
++		u32 now = readl(base + H2_DMA_PROGRESS);
++
++		if ((now >> 16) != (progress >> 16) ||
++		    (u16)now == (now >> 16))
++			break;
++		usleep_range(500, 1000);
++	}
++	resumed = n < 20;
++	if (!resumed)
++		ad->dma_failed++;
++	dev_notice(ad->dev, "H2-DMA: resumed=%u new_hw=%08x stalls=%u exercises=%u failed=%u\n",
++		   resumed, readl(base + H2_DMA_PROGRESS), ad->dma_stalls,
++		   ad->dma_exercises, ad->dma_failed);
++enable:
++	napi_enable(&ad->napi);
++	writel(~ZX_TM_INT_RX, base + ZX_TM_INT_MASK);
++	enable_irq(ad->irq);
++	napi_schedule(&ad->napi);
++idle:
++	ad->quiet_since = jiffies;
++unlock:
++	rtnl_unlock();
++rearm:
++	schedule_delayed_work(&ad->dma_watch, delay);
++}
++
++
+ /* ---- TX path ------------------------------------------------------- */
+ 
+ static netdev_tx_t zx_eth_xmit(struct sk_buff *skb, struct net_device *netdev)
+@@ -674,6 +797,8 @@
+ 
+ 	dma_wmb();
+ 	writel(1, base + ZX_DMA_TX_START);
++	/* Drain the posted doorbell before another CPU takes the ring. */
++	readl(base + H2_DMA_PROGRESS);
+ 
+ 	adapter->tx_cur_idx++;
+ 	adapter->tx_pending++;
+@@ -1201,6 +1326,9 @@
+ 	int i;
+ 
+ 	rtnl_lock();
++	seq_printf(s, "h2_dma_r2 stalls=%u exercises=%u failed=%u hw=%08x\n",
++		   adapter->dma_stalls, adapter->dma_exercises,
++		   adapter->dma_failed, readl(adapter->base + H2_DMA_PROGRESS));
+ 	seq_printf(s, "arena=%pad open_count=%d\n",
+ 		   &adapter->buf_pool_dma, adapter->open_count);
+ 	seq_printf(s, "tx_submitted=%u tx_completed=%u tx_pending=%u tx_done_excess=%u rx_resync=%u\n",
+@@ -1474,6 +1602,11 @@
+ 	zx_sw_init(adapter);
+ 	schedule_delayed_work(&adapter->mib_work, ZX_MIB_INTERVAL);
+ 
++	INIT_DELAYED_WORK(&adapter->dma_watch, h2_dma_watch);
++	adapter->quiet_since = jiffies;
++	schedule_delayed_work(&adapter->dma_watch, msecs_to_jiffies(1000));
++	dev_notice(dev, "H2-DMA: R2 armed check_ms=%d stall_ms=%d\n",
++		   H2_DMA_CHECK_MS, H2_DMA_TIMEOUT_MS);
+ 	zx_eth_debugfs_init(adapter);
+ 	return 0;
+ 
+@@ -1521,6 +1654,7 @@
+ 	if (!adapter)
+ 		return;
+ 
++	cancel_delayed_work_sync(&adapter->dma_watch);
+ 	rtnl_lock();
+ 	for (i = 0; i < ZX_NUM_PORTS; i++) {
+ 		if (!adapter->ports[i])
+--- a/drivers/net/ethernet/zte/zx279128s-eth.h
++++ b/drivers/net/ethernet/zte/zx279128s-eth.h
+@@ -307,6 +307,11 @@
+ 	dma_addr_t		tab1_dma;
+ 
+ 	u32			tx_cur_idx;
++	struct delayed_work	dma_watch;
++	unsigned long		quiet_since;
++	u32			seen_done, seen_hw;
++	u32			dma_stalls, dma_exercises, dma_failed;
++	u32			dma_retries;
+ 	u32			tx_pending;
+ 	u32			tx_complete_cnt;
+ 	u32			tx_done_excess;

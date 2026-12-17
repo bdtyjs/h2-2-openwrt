@@ -1,0 +1,35 @@
+--- a/arch/arm/mach-zte/platsmp-zx279128s.c
++++ b/arch/arm/mach-zte/platsmp-zx279128s.c
+@@ -42,15 +42,25 @@
+ 		return -ENODEV;
+ 
+ 	/*
+-	 * Store the address before the instruction: a core that wakes up
+-	 * in between still runs the boot loader's vector and goes back to
+-	 * sleep instead of jumping to a stale address.
++	 * writel() calls arm_heavy_mb() before the store. When the optional
++	 * L2 I/O lock is installed, outer_sync() then unlocks with SEV.
++	 * Do not wake the parked CPU between the two vector words. Use
++	 * ordered, uncached SRAM writes and drain them before explicit SEV.
++	 * No change to the L2/PCIe serialization used by the drivers.
+ 	 */
+-	writel(__pa_symbol(secondary_startup), zx279128s_smp_sram + 4);
+-	writel(ZX279128S_JUMP_INSN, zx279128s_smp_sram);
++	dsb(sy);
++	writel_relaxed(__pa_symbol(secondary_startup), zx279128s_smp_sram + 4);
++	dsb(sy);
++	writel_relaxed(ZX279128S_JUMP_INSN, zx279128s_smp_sram);
++	dsb(sy);
++	if (readl_relaxed(zx279128s_smp_sram) != ZX279128S_JUMP_INSN ||
++	    readl_relaxed(zx279128s_smp_sram + 4) != __pa_symbol(secondary_startup))
++		return -EIO;
++	dsb(sy);
++	dsb_sev();
+ 
+-	/* Complete both writes, then wake the core */
+-	dsb_sev();
++	pr_notice("H2-SMP: CPU%u vector verified, original %08x %08x, SEV after both stores\n",
++		  cpu, zx279128s_boot_vector[0], zx279128s_boot_vector[1]);
+ 
+ 	return 0;
+ }

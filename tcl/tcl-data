@@ -1,0 +1,84 @@
+#!/bin/sh /etc/rc.common
+# TCL T30 Pro, only for the documented two-slot layout. Never initialize, resize, or repair a volume here.
+START=18
+STOP=80
+
+data_layout() {
+    [ "$(cat /tmp/sysinfo/board_name)" = tcl,t30-pro ] &&
+    [ "$(cat /sys/class/ubi/ubi0/mtd_num)" = 16 ] &&
+    [ "$(cat /sys/class/ubi/ubi0_2/name)" = rootfs_data ] &&
+    grep -q '^/dev/ubi0_2 /overlay ubifs rw,' /proc/mounts &&
+    [ "$(cat /sys/class/mtd/mtd16/name)" = rootfs ] &&
+    [ "$(cat /sys/class/mtd/mtd16/offset)" = 70516736 ] &&
+    [ "$(cat /sys/class/mtd/mtd17/name)" = rootfs_1 ] &&
+    [ "$(cat /sys/class/mtd/mtd17/offset)" = 9961472 ] &&
+    [ "$(cat /sys/class/mtd/mtd17/size)" = 60555264 ] &&
+    [ ! -L /mnt ] && [ ! -L /mnt/data ]
+}
+
+data_volume() {
+    [ "$(cat /sys/class/ubi/ubi1/mtd_num)" = 17 ] &&
+    [ "$(cat /sys/class/ubi/ubi1/volumes_count)" = 1 ] &&
+    [ "$(cat /sys/class/ubi/ubi1_0/name)" = tcl_data ] &&
+    [ "$(cat /sys/class/ubi/ubi1_0/type)" = dynamic ] &&
+    [ "$(cat /sys/class/ubi/ubi1_0/corrupted)" = 0 ] &&
+    [ "$(cat /sys/class/ubi/ubi1_0/upd_marker)" = 0 ] &&
+    [ -c /dev/ubi1_0 ]
+}
+
+data_identity() {
+    [ "$(cat /mnt/data/.tcl-data-volume 2>/dev/null)" = 'tcl-t30-pro:0x00980000:tcl_data:1' ]
+}
+
+data_start() {
+    local i node
+    data_layout || return 1
+    if grep -q ' /mnt/data ' /proc/mounts; then
+        data_volume && grep -q '^/dev/ubi1_0 /mnt/data ubifs rw,' /proc/mounts && data_identity
+        return $?
+    fi
+    if [ ! -d /sys/class/ubi/ubi1 ]; then
+        for node in /sys/class/ubi/ubi*/mtd_num; do
+            [ "$(cat "$node")" != 17 ] || return 1
+        done
+        # Refuse a blank device, reinstalled stock firmware, or a different image.
+        local seq
+        seq=$(cat /etc/tcl-data.image-seq) || return 1
+        [ "${#seq}" -eq 8 ] && [ "$seq" != 00000000 ] && [ "$seq" != ffffffff ] &&
+            printf '%s\n' "$seq" | grep -Eq '^[0-9a-f]{8}$' || return 1
+        [ "$(hexdump -s 24 -n 4 -e '4/1 "%02x"' /dev/mtd17ro)" = "$seq" ] || return 1
+        ubiattach /dev/ubi_ctrl -m 17 -d 1 >/dev/null || return 1
+    fi
+    for i in 1 2 3 4 5; do [ -c /dev/ubi1_0 ] && break; sleep 1; done
+    data_volume || return 1
+    [ -d /mnt/data ] || mkdir -m 700 /mnt/data || return 1
+    [ -z "$(ls -A /mnt/data)" ] || return 1
+    mount -t ubifs -o ro,nodev,nosuid,noexec,noatime /dev/ubi1_0 /mnt/data || return 1
+    if data_identity && mount -t ubifs -o remount,rw,nodev,nosuid,noexec,noatime /dev/ubi1_0 /mnt/data &&
+        grep -q '^/dev/ubi1_0 /mnt/data ubifs rw,' /proc/mounts; then
+        return 0
+    fi
+    umount /mnt/data
+    return 1
+}
+
+start() {
+    data_start && return 0
+    logger -t tcl-data 'Optional data volume not mounted. Check slot, device and volume identity.'
+    return 1
+}
+
+boot() {
+    # Storage is optional. Do not prevent network and other services from starting.
+    start || return 0
+}
+
+stop() {
+    [ -d /sys/class/ubi/ubi1 ] || return 0
+    data_layout && data_volume || return 1
+    if grep -q ' /mnt/data ' /proc/mounts; then
+        grep -q '^/dev/ubi1_0 /mnt/data ubifs ' /proc/mounts && data_identity || return 1
+        umount /mnt/data || return 1
+    fi
+    ubidetach /dev/ubi_ctrl -d 1
+}

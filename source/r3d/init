@@ -1,0 +1,15 @@
+#!/bin/sh
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+. /lib/h2-root-select.sh
+
+if mount -t sysfs sysfs /sys && h2_select_root; then
+    if umount /sys; then
+        h2_log "starting OpenWrt from $h2_selected"
+        exec switch_root "$h2_root" /sbin/init
+    fi
+fi
+
+h2_log "no usable root or root switch failed; use the serial bootloader to recover"
+while :; do sleep 60; done
